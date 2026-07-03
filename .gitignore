@@ -1,0 +1,22 @@
+# DevMCP (mocdem-devmcp) .gitignore
+# The MoC-DEM development MCP server. Tracks source, packaging, docs,
+# and the bug tracker; excludes virtualenvs, caches, and runtime state.
+
+# --- Python virtualenv & caches ---
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# --- Build artifacts ---
+dist/
+build/
+*.egg-info/
+
+# --- Runtime state (regenerated per session, machine-specific) ---
+heartbeat.json
+.mocdem/
+
+# --- Volatile session notes (working state, not source history) ---
+SESSION_BRIEF.md

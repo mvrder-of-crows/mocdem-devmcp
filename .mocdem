@@ -1,0 +1,10 @@
+{
+  "name": "DevMCP",
+  "type": "python",
+  "created": "2026-06-06",
+  "mocdem_version": "1.0.0",
+  "requires_tools": ["python", "uv"],
+  "skip_layout_check": true,
+  "tools": {},
+  "scripts": {}
+}

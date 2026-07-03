@@ -1,0 +1,21 @@
+[project]
+name = "devmcp"
+version = "1.0.0"
+description = "MoC-DEM MCP server — AI control interface for the dev environment"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "mcp>=1.27.1",
+    "psutil>=6.0.0",
+    "pytest>=9.0.3",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+include = ["mcp_server.py"]
