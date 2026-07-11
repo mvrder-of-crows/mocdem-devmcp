@@ -52,6 +52,14 @@ def cmd_clear(store: HeartbeatStore, args) -> int:
     return 0
 
 
+def cmd_end(store: HeartbeatStore, args) -> int:
+    hb = store.end(summary=args.summary or "")
+    print(f"Session ended cleanly @ {hb.updated_at}.")
+    if hb.summary:
+        print(f"Summary: {hb.summary}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="DevMCP-heartbeat",
@@ -71,6 +79,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     c = sub.add_parser("clear", help="remove the snapshot")
     c.set_defaults(func=cmd_clear)
+
+    e = sub.add_parser("end", help="mark the session as cleanly ended")
+    e.add_argument("--summary", default="")
+    e.set_defaults(func=cmd_end)
 
     return p
 

@@ -91,6 +91,26 @@ def cmd_fix(store: BugStore, args) -> int:
     return 0
 
 
+def cmd_mark_fixed(store: BugStore, args) -> int:
+    try:
+        bug = store.mark_fixed(args.bug_id, note=args.note)
+    except KeyError:
+        print(f"No such bug: {args.bug_id}")
+        return 1
+    print(f"{bug.id} marked fixed (unconditional -- no test-marker check).")
+    return 0
+
+
+def cmd_reopen(store: BugStore, args) -> int:
+    try:
+        bug = store.reopen(args.bug_id, status=args.status, note=args.note or "")
+    except KeyError:
+        print(f"No such bug: {args.bug_id}")
+        return 1
+    print(f"{bug.id} status set to '{bug.status}'.")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="DevMCP-bugs", description="DevMCP bug tracker")
     sub = p.add_subparsers(dest="command", required=True)
@@ -103,7 +123,7 @@ def build_parser() -> argparse.ArgumentParser:
     a.set_defaults(func=cmd_add)
 
     l = sub.add_parser("list", help="list bugs")
-    l.add_argument("--status", default=None, choices=["open", "fixed", "deferred"])
+    l.add_argument("--status", default=None, choices=["open", "fixed", "deferred", "needs_verification"])
     l.add_argument("--severity", default=None, choices=["CRITICAL", "MEDIUM", "LOW"])
     l.add_argument("--area", default=None)
     l.set_defaults(func=cmd_list)
@@ -116,6 +136,17 @@ def build_parser() -> argparse.ArgumentParser:
     f.add_argument("bug_id")
     f.add_argument("--note", required=True, help="what fixed it / how verified")
     f.set_defaults(func=cmd_fix)
+
+    mf = sub.add_parser("mark-fixed", help="mark a bug fixed unconditionally (no test-marker check)")
+    mf.add_argument("bug_id")
+    mf.add_argument("--note", required=True, help="what fixed it / how verified")
+    mf.set_defaults(func=cmd_mark_fixed)
+
+    ro = sub.add_parser("reopen", help="move a bug back to an active status")
+    ro.add_argument("bug_id")
+    ro.add_argument("--status", default="open", choices=["open", "deferred", "needs_verification"])
+    ro.add_argument("--note", default="", help="optional reason, appended to history")
+    ro.set_defaults(func=cmd_reopen)
 
     return p
 

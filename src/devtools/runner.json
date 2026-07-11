@@ -1,0 +1,5 @@
+{
+  "heartbeat_cmd": ["{python}", "-m", "devtools.heartbeat.cli"],
+  "bugs_cmd": ["{python}", "-m", "devtools.bugs.cli"],
+  "cwd": "src"
+}

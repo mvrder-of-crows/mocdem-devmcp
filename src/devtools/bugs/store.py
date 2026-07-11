@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Optional
 
 SEVERITIES = ("CRITICAL", "MEDIUM", "LOW")
-STATUSES = ("open", "fixed", "deferred")
+STATUSES = ("open", "fixed", "deferred", "needs_verification")
 
 # bugs.json lives at the project root, next to pyproject.toml.
 DEFAULT_STORE = Path(__file__).resolve().parents[3] / "bugs.json"
@@ -117,5 +117,24 @@ class BugStore:
         bug.status = "fixed"
         bug.fixed_at = _now()
         bug.fixed_note = note
+        self.save()
+        return bug
+
+    def reopen(self, bug_id: str, status: str = "open", note: str = "") -> Bug:
+        """Move a bug back to an active status (BUG-123's project-mode
+        counterpart to mark_fixed). Mirrors the host's own reopen_bug --
+        catches the "marked fixed but never actually verified" failure mode.
+        """
+        if status not in STATUSES:
+            raise ValueError(f"status must be one of {STATUSES}, got {status!r}")
+        bug = self.get(bug_id)
+        if bug is None:
+            raise KeyError(f"no such bug: {bug_id}")
+        prev = bug.status
+        bug.status = status
+        bug.fixed_at = None
+        if note:
+            existing = bug.fixed_note or ""
+            bug.fixed_note = (existing + f"\n[reopened {prev}->{status}]: {note}").strip()
         self.save()
         return bug

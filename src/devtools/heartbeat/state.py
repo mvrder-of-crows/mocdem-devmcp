@@ -29,6 +29,8 @@ class Heartbeat:
     current_line: int = -1
     context: dict[str, Any] = field(default_factory=dict)
     updated_at: str = field(default_factory=_now)
+    status: str = "active"
+    summary: str = ""
 
 
 class HeartbeatStore:
@@ -66,3 +68,21 @@ class HeartbeatStore:
     def clear(self) -> None:
         if self.path.exists():
             self.path.unlink()
+
+    def end(self, summary: str = "") -> Heartbeat:
+        """Persist a clean-session-end snapshot (BUG-104/BUG-106).
+
+        Unlike clear() (a hard wipe), end() writes an explicit status="clean"
+        record with the ended-session summary. This mirrors the host's own
+        session_end() in mcp_server.py, which also keeps the record and
+        flips status rather than deleting it. get_last_session(project=...)
+        and orient(project=...) both key off this exact 'status' field.
+        """
+        hb = Heartbeat(
+            action="(session ended)",
+            pending=[],
+            status="clean",
+            summary=summary,
+        )
+        self.path.write_text(json.dumps(asdict(hb), indent=2) + "\n", encoding="utf-8")
+        return hb

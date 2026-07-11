@@ -415,6 +415,70 @@ def _resolve_project_dir(project: str) -> tuple:
     return safe, None
 
 
+def _resolve_devtools_cmd(proj_dir: Path, kind: str) -> tuple:
+    """
+    Resolve the argv prefix + cwd to invoke a project's devtools CLI
+    (BUG-123/BUG-135). kind is "heartbeat" or "bugs".
+
+    Primary path: reads src/devtools/runner.json, a marker scaffolded next
+    to the devtools code itself (BUG-65's project_systems), declaring the
+    exact invocation for whatever language that scaffold was written in.
+    This is deliberately decoupled from the project's current detected
+    type -- a project's type can change after scaffolding (e.g. Playman
+    python->godot) while its devtools stay whatever language they were
+    built in. No language names appear in this function's primary path.
+
+    Placeholder substitution: "{python}" -> sys.executable (the host
+    runtime -- Python is bootstrap infrastructure per BUG-51's existing
+    carve-out, not a language branch). Any other "{tool}" ->
+    _resolve_tool_exe(tool) via config, falling back to the bare name.
+
+    Legacy fallback (only for a project missing runner.json entirely --
+    none should exist as of the BUG-123/135 fix, all pre-existing devtools
+    scaffolds were backfilled): checks for cli.py then cli.js directly.
+    Returns (None, None, error) if truly no devtools scaffold exists, so
+    callers can give the same clean message as before this fix.
+    """
+    src_dir = proj_dir / "src"
+    runner_path = src_dir / "devtools" / "runner.json"
+    key = f"{kind}_cmd"
+
+    if runner_path.exists():
+        try:
+            runner = json.loads(runner_path.read_text(encoding="utf-8"))
+        except Exception as e:
+            return None, None, f"could not parse {runner_path}: {e}"
+        cmd_template = runner.get(key)
+        if not cmd_template:
+            return None, None, f"runner.json has no '{key}' entry"
+        try:
+            from mocdem.platform_resolver import resolve as _resolve_platform
+            if isinstance(cmd_template, dict):
+                cmd_template = _resolve_platform(cmd_template)
+        except Exception:
+            pass
+        cwd = proj_dir / runner.get("cwd", "src")
+    elif (src_dir / "devtools" / kind / "cli.py").exists():
+        cmd_template = ["{python}", "-m", f"devtools.{kind}.cli"]
+        cwd = src_dir
+    elif (src_dir / "devtools" / kind / "cli.js").exists():
+        cmd_template = ["{node}", f"src/devtools/{kind}/cli.js"]
+        cwd = proj_dir
+    else:
+        return None, None, "no devtools scaffold found (no runner.json, cli.py, or cli.js)"
+
+    argv = []
+    for token in cmd_template:
+        if token == "{python}":
+            argv.append(sys.executable)
+        elif token.startswith("{") and token.endswith("}"):
+            resolved = _resolve_tool_exe(token[1:-1])
+            argv.append(resolved or token[1:-1])
+        else:
+            argv.append(token)
+    return argv, cwd, None
+
+
 # =============================================================================
 # File System Tools
 # =============================================================================
@@ -523,7 +587,42 @@ def str_replace(
         _lock = _find_project_lock(safe)
         if _lock:
             return _project_lock_denial(safe, _lock)
-        content = Path(safe).read_text(encoding="utf-8")
+
+        # BUG-122: str_replace intermittently raised a "file not found"-style
+        # error on SESSION_BRIEF.md while append_to_file/search_and_replace
+        # succeeded on the same path moments later. Root cause was never
+        # isolated live, but the most plausible mechanism is a transient
+        # Windows sharing-violation/race on a large, frequently-appended
+        # file (the observer/heartbeat path writes to this same file) --
+        # the same class of race BUG-120 hit and fixed with a retry in
+        # config.save(). Two defenses added here:
+        #  1. An explicit pre-check distinguishes "genuinely doesn't exist"
+        #     from any other IO error, instead of letting a bare read raise
+        #     an ambiguous, easily-misread exception.
+        #  2. A short retry-with-backoff around the read absorbs a
+        #     transient lock/race without masking a real missing file (the
+        #     existence check above already ruled that out).
+        if not os.path.exists(safe):
+            return f"Error: file not found: {file_path} (resolved to {safe})"
+
+        content = None
+        last_err = None
+        for attempt in range(3):
+            try:
+                content = Path(safe).read_text(encoding="utf-8")
+                break
+            except (FileNotFoundError, PermissionError, OSError) as e:
+                last_err = e
+                if attempt < 2:
+                    import time as _time
+                    _time.sleep(0.15 * (attempt + 1))
+        if content is None:
+            return (
+                f"Error: could not read {safe} after 3 attempts ({last_err}). "
+                f"File exists on disk but may be locked by another process "
+                f"(e.g. the filesystem watcher). Try again in a moment."
+            )
+
         count = content.count(old_str)
         if count == 0:
             return "Error: old_str not found in file. No changes made."
@@ -533,7 +632,19 @@ def str_replace(
                 "Add more surrounding context to make it unambiguous. No changes made."
             )
         new_content = content.replace(old_str, new_str, 1)
-        Path(safe).write_text(new_content, encoding="utf-8")
+
+        for attempt in range(3):
+            try:
+                Path(safe).write_text(new_content, encoding="utf-8")
+                break
+            except (PermissionError, OSError) as e:
+                last_err = e
+                if attempt < 2:
+                    import time as _time
+                    _time.sleep(0.15 * (attempt + 1))
+                else:
+                    return f"Error: could not write {safe} after 3 attempts ({last_err}). No changes saved."
+
         return (
             f"Replaced 1 occurrence in {safe}.\n"
             f"  Removed: {len(old_str.splitlines())} line(s)\n"
@@ -1157,6 +1268,104 @@ def get_running_processes() -> str:
             except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
                 continue
         return "\n".join(lines) if lines else "No relevant processes found."
+    except Exception as e:
+        return f"Error: {e}"
+
+
+@server.tool(annotations={"title": "Cleanup Orphaned Processes", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": True})
+def cleanup_orphaned_processes(
+    dry_run: Annotated[bool, Field(description="If True (default), only report what would be killed -- nothing is terminated.")] = True,
+) -> str:
+    """
+    Find and optionally terminate orphaned python.exe/uv.exe/claude.exe
+    processes (BUG-103). These accumulate when the DevMCP server or a
+    spawned subprocess is killed abruptly (e.g. a hung tool call force-
+    stopped from Task Manager) instead of exiting cleanly -- the child
+    process is left running with no live parent, and piles up across
+    sessions until the server itself starts hanging under the load of
+    dozens of zombie interpreters/venvs.
+
+    Orphan detection is conservative: a tracked-keyword process (python,
+    uv, claude) whose parent PID no longer exists at all. This never
+    touches a process whose parent is alive, even if that parent is
+    unrelated to MoC-DEM -- it only targets processes that have already
+    lost their entire parent chain. The current MCP server process and
+    all of its own ancestors are always excluded, so this can never kill
+    itself or the process that invoked it.
+
+    Defaults to dry_run=True. Call again with dry_run=False to actually
+    terminate the listed processes via taskkill /T /F once you've
+    reviewed the candidate list.
+    """
+    try:
+        keywords = ["python", "uv", "claude"]
+        my_pid = os.getpid()
+        my_ancestors = set()
+        try:
+            p = psutil.Process(my_pid)
+            while p is not None:
+                my_ancestors.add(p.pid)
+                p = p.parent()
+        except Exception:
+            pass
+
+        candidates = []
+        for proc in psutil.process_iter(['pid', 'name', 'ppid']):
+            try:
+                name = (proc.info['name'] or '').lower()
+                pid = proc.info['pid']
+                ppid = proc.info['ppid']
+                if pid in my_ancestors:
+                    continue
+                if not any(kw in name for kw in keywords):
+                    continue
+                parent_alive = bool(ppid) and psutil.pid_exists(ppid)
+                if not parent_alive:
+                    candidates.append((pid, proc.info['name'] or name, ppid))
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+
+        if not candidates:
+            return "No orphaned processes found."
+
+        lines = [f"Found {len(candidates)} orphaned process(es):"]
+        killed, failed = [], []
+        for pid, name, ppid in candidates:
+            lines.append(f"  {name:<24} PID {pid}  (parent PID {ppid} not running)")
+            if not dry_run:
+                result = subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/T", "/F"],
+                    capture_output=True, text=True, timeout=10,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                    encoding="utf-8", errors="replace",
+                )
+                if result.returncode == 0:
+                    killed.append(pid)
+                else:
+                    failed.append((pid, result.stderr.strip() or result.stdout.strip()))
+
+        if dry_run:
+            lines.append("\nDry run -- nothing killed. Call again with dry_run=False to terminate these.")
+        else:
+            lines.append(f"\nKilled {len(killed)} process(es): {killed}")
+            if failed:
+                lines.append("Failed to kill:")
+                for pid, err in failed:
+                    lines.append(f"  PID {pid}: {err}")
+            try:
+                from datetime import datetime
+                logbook = Path(CFG["paths"]["logbook"])
+                ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                entry = (
+                    f"\n---\n**[ACTION]** {ts}\n"
+                    f"cleanup_orphaned_processes: killed {len(killed)} orphan(s) {killed}"
+                    + (f", {len(failed)} failure(s)" if failed else "") + "\n"
+                )
+                with open(logbook, "a", encoding="utf-8") as f:
+                    f.write(entry)
+            except Exception:
+                pass
+        return "\n".join(lines)
     except Exception as e:
         return f"Error: {e}"
 
@@ -2116,13 +2325,40 @@ def list_bugs(
     status: Annotated[str, Field(description="Filter: open, fixed, deferred, needs_verification. Empty = all.")] = "",
     severity: Annotated[str, Field(description="Filter: CRITICAL, MEDIUM, LOW. Empty = all.")] = "",
     area: Annotated[str, Field(description="Filter by area, e.g. export, vm, git. Empty = all.")] = "",
+    project: Annotated[str, Field(description="Optional project name. When given, lists that project's own bugs instead of root Bugs.json. Empty = host.")] = "",
 ) -> str:
     """
     List bugs from Bugs.json, optionally filtered by status, severity, and/or area.
     Returns one line per bug: id, severity, area, status, title.
     Use get_bug(id) for the full record including fix_direction.
+
+    Pass `project` to list a sub-project's own bugs instead of the host's
+    (BUG-123) -- same convention as heartbeat(project=...).
     """
     try:
+        if project:
+            proj_dir, err = _resolve_project_dir(project)
+            if err:
+                return f"Error: {err}"
+            argv, cwd, rerr = _resolve_devtools_cmd(proj_dir, "bugs")
+            if argv is None:
+                return f"'{project}' has no project-local devtools/bugs ({rerr})."
+            cmd = argv + ["list"]
+            if status:
+                cmd += ["--status", status]
+            if severity:
+                cmd += ["--severity", severity]
+            if area:
+                cmd += ["--area", area]
+            result = subprocess.run(
+                cmd, cwd=str(cwd), capture_output=True, text=True, timeout=30,
+                stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
+                encoding="utf-8", errors="replace",
+            )
+            if result.returncode != 0:
+                return f"Error running {project}'s bugs CLI: {result.stderr.strip() or result.stdout.strip()}"
+            return result.stdout.strip()
+
         bugs = _load_bugs().get("bugs", [])
         if status:
             bugs = [b for b in bugs if b.get("status", "").lower() == status.lower()]
@@ -2146,9 +2382,31 @@ def list_bugs(
 @server.tool(annotations={"title": "Get Bug", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False})
 def get_bug(
     bug_id: Annotated[str, Field(description="Bug id, e.g. 'BUG-17'.", min_length=1)],
+    project: Annotated[str, Field(description="Optional project name. When given, reads from that project's own bugs instead of root Bugs.json. Empty = host.")] = "",
 ) -> str:
-    """Return the full record for a single bug by id (e.g. 'BUG-17')."""
+    """Return the full record for a single bug by id (e.g. 'BUG-17').
+
+    Pass `project` to read from a sub-project's own bug tracker instead of
+    the host's (BUG-123) -- same convention as heartbeat(project=...).
+    """
     try:
+        if project:
+            proj_dir, err = _resolve_project_dir(project)
+            if err:
+                return f"Error: {err}"
+            argv, cwd, rerr = _resolve_devtools_cmd(proj_dir, "bugs")
+            if argv is None:
+                return f"'{project}' has no project-local devtools/bugs ({rerr})."
+            cmd = argv + ["show", bug_id]
+            result = subprocess.run(
+                cmd, cwd=str(cwd), capture_output=True, text=True, timeout=30,
+                stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
+                encoding="utf-8", errors="replace",
+            )
+            if result.returncode != 0:
+                return f"Error running {project}'s bugs CLI: {result.stderr.strip() or result.stdout.strip()}"
+            return result.stdout.strip()
+
         for b in _load_bugs().get("bugs", []):
             if b.get("id", "").lower() == bug_id.lower():
                 return json.dumps(b, indent=2)
@@ -2164,9 +2422,31 @@ def add_bug(
     severity: Annotated[str, Field(description="CRITICAL, MEDIUM, or LOW.")] = "MEDIUM",
     area: Annotated[str, Field(description="Free-text area, e.g. export, vm, manifests.")] = "general",
     fix_direction: Annotated[str, Field(description="Optional pointer at how to fix.")] = "",
+    project: Annotated[str, Field(description="Optional project name (e.g. 'Playman'). When given, adds to that project's own bugs.json via its devtools CLI instead of root Bugs.json. Empty = host.")] = "",
 ) -> str:
-    """Add a new bug to Bugs.json. Auto-assigns the next available BUG-NN id."""
+    """Add a new bug to Bugs.json. Auto-assigns the next available BUG-NN id.
+
+    Pass `project` to add to a sub-project's own bug tracker instead of the
+    host's (BUG-123) -- same convention as heartbeat(project=...).
+    """
     try:
+        if project:
+            proj_dir, err = _resolve_project_dir(project)
+            if err:
+                return f"Error: {err}"
+            argv, cwd, rerr = _resolve_devtools_cmd(proj_dir, "bugs")
+            if argv is None:
+                return f"'{project}' has no project-local devtools/bugs ({rerr})."
+            cmd = argv + ["add", title, "--desc", description, "--severity", severity.upper(), "--area", area]
+            result = subprocess.run(
+                cmd, cwd=str(cwd), capture_output=True, text=True, timeout=30,
+                stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
+                encoding="utf-8", errors="replace",
+            )
+            if result.returncode != 0:
+                return f"Error running {project}'s bugs CLI: {result.stderr.strip() or result.stdout.strip()}"
+            return result.stdout.strip()
+
         data = _load_bugs()
         new_id = _next_bug_id(data)
         entry = {
@@ -2187,12 +2467,36 @@ def add_bug(
 def mark_bug_fixed(
     bug_id: Annotated[str, Field(description="Bug id, e.g. 'BUG-33'.", min_length=1)],
     note: Annotated[str, Field(description="What was fixed and how it was verified.", min_length=1)],
+    project: Annotated[str, Field(description="Optional project name. When given, marks fixed in that project's own bugs.json instead of root Bugs.json. Empty = host.")] = "",
 ) -> str:
     """
     Mark a bug as fixed, record the verification note and timestamp, and append
     a matching [VERIFY] entry to Logbook.md automatically.
+
+    Pass `project` to mark fixed in a sub-project's own bug tracker instead
+    of the host's (BUG-123) -- routes to that project's bugs CLI's
+    "mark-fixed" command (unconditional, no test-marker check -- matches
+    this tool's own semantics, unlike the CLI's "fix" command which
+    enforces a passing @pytest.mark.bug test).
     """
     try:
+        if project:
+            proj_dir, err = _resolve_project_dir(project)
+            if err:
+                return f"Error: {err}"
+            argv, cwd, rerr = _resolve_devtools_cmd(proj_dir, "bugs")
+            if argv is None:
+                return f"'{project}' has no project-local devtools/bugs ({rerr})."
+            cmd = argv + ["mark-fixed", bug_id, "--note", note]
+            result = subprocess.run(
+                cmd, cwd=str(cwd), capture_output=True, text=True, timeout=30,
+                stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
+                encoding="utf-8", errors="replace",
+            )
+            if result.returncode != 0:
+                return f"Error running {project}'s bugs CLI: {result.stderr.strip() or result.stdout.strip()}"
+            return result.stdout.strip()
+
         from datetime import datetime
         data = _load_bugs()
         found = next((b for b in data.get("bugs", []) if b.get("id", "").lower() == bug_id.lower()), None)
@@ -2226,6 +2530,7 @@ def reopen_bug(
     bug_id: Annotated[str, Field(description="Bug id, e.g. 'BUG-13'.", min_length=1)],
     status: Annotated[str, Field(description="Target status: open, deferred, or needs_verification.")] = "open",
     note: Annotated[str, Field(description="Optional reason; appended to history and logged.")] = "",
+    project: Annotated[str, Field(description="Optional project name. When given, reopens in that project's own bugs.json instead of root Bugs.json. Empty = host.")] = "",
 ) -> str:
     """
     Move a bug back to an active status without hand-editing Bugs.json. The
@@ -2234,6 +2539,9 @@ def reopen_bug(
 
     status must be one of: open, deferred, needs_verification. To mark a bug
     fixed, use mark_bug_fixed instead.
+
+    Pass `project` to reopen in a sub-project's own bug tracker instead of
+    the host's (BUG-123) -- same convention as heartbeat(project=...).
     """
     try:
         from datetime import datetime
@@ -2244,6 +2552,26 @@ def reopen_bug(
                 f"Error: invalid status '{status}'. Use one of: {', '.join(sorted(valid))}. "
                 f"To mark a bug fixed, use mark_bug_fixed instead."
             )
+
+        if project:
+            proj_dir, err = _resolve_project_dir(project)
+            if err:
+                return f"Error: {err}"
+            argv, cwd, rerr = _resolve_devtools_cmd(proj_dir, "bugs")
+            if argv is None:
+                return f"'{project}' has no project-local devtools/bugs ({rerr})."
+            cmd = argv + ["reopen", bug_id, "--status", status]
+            if note:
+                cmd += ["--note", note]
+            result = subprocess.run(
+                cmd, cwd=str(cwd), capture_output=True, text=True, timeout=30,
+                stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
+                encoding="utf-8", errors="replace",
+            )
+            if result.returncode != 0:
+                return f"Error running {project}'s bugs CLI: {result.stderr.strip() or result.stdout.strip()}"
+            return result.stdout.strip()
+
         data = _load_bugs()
         found = next((b for b in data.get("bugs", []) if b.get("id", "").lower() == bug_id.lower()), None)
         if found is None:
@@ -2301,13 +2629,13 @@ def heartbeat(
             proj_dir, err = _resolve_project_dir(project)
             if err:
                 return f"Error: {err}"
-            src_dir = proj_dir / "src"
-            if not (src_dir / "devtools" / "heartbeat" / "cli.py").exists():
+            argv, cwd, rerr = _resolve_devtools_cmd(proj_dir, "heartbeat")
+            if argv is None:
                 return (
-                    f"'{project}' has no project-local devtools/heartbeat. "
+                    f"'{project}' has no project-local devtools/heartbeat ({rerr}). "
                     f"If it predates BUG-65, re-run init's project-systems scaffold."
                 )
-            cmd = [sys.executable, "-m", "devtools.heartbeat.cli", "beat", action]
+            cmd = argv + ["beat", action]
             for p in pending:
                 cmd += ["--pending", p]
             if current_file:
@@ -2315,7 +2643,7 @@ def heartbeat(
             if current_line != -1:
                 cmd += ["--line", str(current_line)]
             result = subprocess.run(
-                cmd, cwd=str(src_dir), capture_output=True, text=True, timeout=30,
+                cmd, cwd=str(cwd), capture_output=True, text=True, timeout=30,
                 stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
                 encoding="utf-8", errors="replace",
             )
@@ -2367,17 +2695,17 @@ def session_end(
             proj_dir, err = _resolve_project_dir(project)
             if err:
                 return f"Error: {err}"
-            src_dir = proj_dir / "src"
-            if not (src_dir / "devtools" / "heartbeat" / "cli.py").exists():
+            argv, cwd, rerr = _resolve_devtools_cmd(proj_dir, "heartbeat")
+            if argv is None:
                 return (
-                    f"'{project}' has no project-local devtools/heartbeat. "
+                    f"'{project}' has no project-local devtools/heartbeat ({rerr}). "
                     f"If it predates BUG-65, re-run init's project-systems scaffold."
                 )
-            cmd = [sys.executable, "-m", "devtools.heartbeat.cli", "end"]
+            cmd = argv + ["end"]
             if summary:
                 cmd += ["--summary", summary]
             result = subprocess.run(
-                cmd, cwd=str(src_dir), capture_output=True, text=True, timeout=30,
+                cmd, cwd=str(cwd), capture_output=True, text=True, timeout=30,
                 stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
                 encoding="utf-8", errors="replace",
             )
