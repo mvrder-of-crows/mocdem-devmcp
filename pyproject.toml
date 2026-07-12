@@ -8,6 +8,7 @@ dependencies = [
     "mcp>=1.27.1",
     "psutil>=6.0.0",
     "pytest>=9.0.3",
+    "rich>=15.0.0",
 ]
 
 [tool.pytest.ini_options]

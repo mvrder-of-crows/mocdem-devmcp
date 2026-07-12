@@ -165,6 +165,7 @@ def _build_run_env() -> dict:
     return env
 
 _RUN_ENV = _build_run_env()
+
 # ---------------------------------------------------------------------------
 # Server
 # ---------------------------------------------------------------------------
@@ -526,6 +527,50 @@ def read_file(file_path: _File) -> str:
         return f"Error: {e}"
 
 
+def _atomic_write_text(target: str, content: str) -> None:
+    """
+    Write content to target atomically: write to a temp file in the same
+    directory, then os.replace() onto the real path. Never truncates the
+    real file in place.
+
+    BUG-144: write_file/str_replace previously used open(path, "w") /
+    Path.write_text(), which truncates the destination the instant it
+    opens -- if that write is ever interrupted (a hung/retried MCP call
+    racing a still-executing one, a killed process, a concurrent
+    filesystem-watcher read) the file can be left empty or, via a stale
+    handle mid-truncate, effectively gone. Same class of race BUG-120
+    already fixed for config.save(); os.replace() is atomic on both
+    Windows and POSIX, so any reader always sees either the fully-old or
+    fully-new file, never a partial one.
+    """
+    import tempfile as _tempfile
+    import time as _time
+    target_path = Path(target)
+    fd, tmp_name = _tempfile.mkstemp(
+        dir=str(target_path.parent), prefix=f".{target_path.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        last_exc = None
+        max_attempts = 10
+        for attempt in range(max_attempts):
+            try:
+                os.replace(tmp_name, target)
+                return
+            except PermissionError as e:
+                last_exc = e
+                if attempt < max_attempts - 1:
+                    _time.sleep(min(0.02 * (2 ** attempt), 0.5))
+        raise last_exc
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 @server.tool(annotations={"title": "Write File", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False})
 def write_file(
     file_path: _File,
@@ -549,8 +594,7 @@ def write_file(
         _lock = _find_project_lock(safe)
         if _lock:
             return _project_lock_denial(safe, _lock)
-        with open(safe, "w", encoding="utf-8") as f:
-            f.write(content)
+        _atomic_write_text(safe, content)
         return f"Written to {safe} successfully."
     except PermissionError as e:
         return f"Error: {e}"
@@ -635,7 +679,7 @@ def str_replace(
 
         for attempt in range(3):
             try:
-                Path(safe).write_text(new_content, encoding="utf-8")
+                _atomic_write_text(safe, new_content)
                 break
             except (PermissionError, OSError) as e:
                 last_err = e
@@ -1798,6 +1842,9 @@ def _git(args, project_path: str) -> str:
             cwd=safe_cwd, capture_output=True, text=True, timeout=60,
             stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
             encoding="utf-8", errors="replace",
+            env=_RUN_ENV.copy(),  # BUG-143: git subcommands (e.g. git-filter-repo)
+            # are resolved via PATH by git itself -- must get the same
+            # startdev-equivalent env _run()/run_command already uses.
         )
         output = result.stdout.strip()
         errors = result.stderr.strip()
@@ -2245,6 +2292,11 @@ def run_mocdem(
             cwd=BASE_DIR, capture_output=True, text=True, timeout=60,
             stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
             encoding="utf-8", errors="replace",
+            env=_RUN_ENV.copy(),  # BUG-143: mocdem CLI subprocesses (e.g.
+            # project_git.py's git/git-filter-repo calls) inherit this
+            # process's env with no PATH resolution of their own -- must
+            # start from the startdev-equivalent env, not the bare one
+            # this MCP server itself was launched with.
         )
         output = result.stdout.strip()
         errors = result.stderr.strip()
@@ -2275,6 +2327,7 @@ def install_tool(
             cwd=BASE_DIR, capture_output=True, text=True, timeout=600,
             stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
             encoding="utf-8", errors="replace",
+            env=_RUN_ENV.copy(),  # BUG-143: see run_mocdem's note
         )
         output = result.stdout.strip()
         errors = result.stderr.strip()
@@ -3218,6 +3271,7 @@ async def run_step(
                     cwd=BASE_DIR, capture_output=True, text=True, timeout=60,
                     stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
                     encoding="utf-8", errors="replace",
+                    env=_RUN_ENV.copy(),  # BUG-143: see run_mocdem's note
                 )
                 if result.returncode == 0:
                     updated_lines[i] = f"{indent}- [x] {item}"
@@ -3376,6 +3430,7 @@ async def orient(
                     capture_output=True, text=True, timeout=30,
                     stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
                     encoding="utf-8", errors="replace",
+                    env=_RUN_ENV.copy(),  # BUG-143: see run_mocdem's note
                 )
                 check_output = result.stdout.strip() or result.stderr.strip() or "No output."
                 check_passed = result.returncode == 0
@@ -3464,6 +3519,7 @@ def _run_gui(subargs: list[str]) -> str:
             cwd=BASE_DIR, capture_output=True, text=True, timeout=60,
             stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
             encoding="utf-8", errors="replace",
+            env=_RUN_ENV.copy(),  # BUG-143: see run_mocdem's note
         )
         output = result.stdout.strip()
         errors = result.stderr.strip()
