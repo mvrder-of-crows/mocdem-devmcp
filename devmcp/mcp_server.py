@@ -210,6 +210,109 @@ def jail(path: str) -> str:
     return resolved
 
 
+# ---------------------------------------------------------------------------
+# Step 38: cross-project write gate.
+#
+# _ACTIVE_PROJECT is session-scoped (in-memory, resets on server restart --
+# not persisted, since a stale acting-project from a prior session is worse
+# than none). Unset by default, which means every write behaves exactly as
+# it did before Step 38 -- this gate is opt-in, not a new default-deny.
+# Agents that need to act cross-project (e.g. editing BlaqplateUI files
+# while conceptually operating as Blaqplate) must call set_active_project()
+# first; subproject.check_write_access() then decides, same rule set
+# jail.py's guard_project_write()/check_project_access() already delegate
+# to for any future CLI-side caller.
+# ---------------------------------------------------------------------------
+_ACTIVE_PROJECT: Optional[str] = None
+
+
+def _resolve_target_project(path: str) -> Optional[tuple[str, str]]:
+    """
+    Return (project_name, relative_path) if `path` falls inside a
+    top-level project directory under PROJECTS_DIR, else None.
+    relative_path uses forward slashes to match push_scope's/subproject's
+    prefix-matching convention (empty string if path IS the project root).
+    """
+    try:
+        p = Path(path).resolve()
+        projects_root = Path(PROJECTS_DIR).resolve()
+        rel = p.relative_to(projects_root)
+    except (OSError, ValueError):
+        return None
+    parts = rel.parts
+    if not parts:
+        return None
+    return parts[0], "/".join(parts[1:])
+
+
+def _find_cross_project_denial(path: str) -> Optional[str]:
+    """
+    Step 38 gate. Returns a denial message string if a write to `path`
+    should be blocked under subproject.check_write_access(), else None.
+
+    No-ops (returns None -- no behavior change from pre-Step-38) whenever:
+      - _ACTIVE_PROJECT is unset (the common case -- see set_active_project())
+      - `path` isn't inside PROJECTS_DIR at all (host/Tools/Archives files)
+      - `path`'s project matches _ACTIVE_PROJECT (self access)
+      - subproject.py can't be imported/consulted for any reason -- fails
+        open rather than blocking every write on an unrelated infra problem,
+        matching project_lock.lock_info()'s own "can't confirm -> don't
+        block" stance for a corrupt/unreadable marker.
+
+    Imports subproject.py lazily via the CLI's own src path (same pattern
+    _build_run_env() already uses for mocdem.config) so mcp_server.py takes
+    no hard import-time dependency on CLI internals.
+    """
+    if not _ACTIVE_PROJECT:
+        return None
+    resolved = _resolve_target_project(path)
+    if resolved is None:
+        return None
+    target_project, relative_path = resolved
+    if target_project == _ACTIVE_PROJECT:
+        return None
+    try:
+        import sys as _sys
+        _cli_src = str(Path(CLI_DIR) / "src")
+        if _cli_src not in _sys.path:
+            _sys.path.insert(0, _cli_src)
+        from mocdem import subproject as _subproject
+        allowed, reason = _subproject.check_write_access(_ACTIVE_PROJECT, target_project, relative_path)
+    except Exception:
+        return None
+    if allowed:
+        return None
+    return (
+        f"Error: cross-project write denied -- '{_ACTIVE_PROJECT}' -> '{target_project}'"
+        + (f" ({relative_path})" if relative_path else "")
+        + f" -- {reason}. Call set_active_project('{target_project}') first if you intend "
+        f"to act as '{target_project}', or check subproject registration with 'mocdem project tree'."
+    )
+
+
+@server.tool(annotations={"title": "Set Active Project", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False})
+def set_active_project(
+    name: Annotated[Optional[str], Field(description="Project name to act as for Step 38 cross-project write checks, or omit/null to clear.")] = None,
+) -> str:
+    """
+    Declare which project this session is acting as, for subproject
+    write-access rules (Step 38). Write-capable tools consult this only
+    when a target path falls inside a DIFFERENT registered project than
+    the one set here -- e.g. set to 'Blaqplate' before editing files
+    under BlaqplateUI's directory, so the parent/child access rules in
+    subproject.check_write_access() actually apply instead of being
+    silently bypassed.
+
+    Session-scoped only (in-memory, resets on server restart) -- not
+    persisted. If never called, cross-project write checks are skipped
+    entirely and every write behaves exactly as it did before Step 38 --
+    no behavior change for a session that only ever touches one project.
+    """
+    global _ACTIVE_PROJECT
+    _ACTIVE_PROJECT = name or None
+    return f"Active project set to '{_ACTIVE_PROJECT}'." if _ACTIVE_PROJECT else "Active project cleared."
+
+
 def _find_project_lock(path: str) -> Optional[dict]:
     """
     Walk upward from `path` looking for a `.mocdem/lock.json` with
@@ -439,8 +542,24 @@ def _resolve_devtools_cmd(proj_dir: Path, kind: str) -> tuple:
     scaffolds were backfilled): checks for cli.py then cli.js directly.
     Returns (None, None, error) if truly no devtools scaffold exists, so
     callers can give the same clean message as before this fix.
+
+    BUG-156: proj_dir is the OUTER project root (Projects/<name>/), but a
+    Step-37 nested project's src/devtools/** lives one level deeper, at
+    proj_dir/<inner_dir>/src/devtools/** -- the project's real content
+    root. Resolving straight off proj_dir here meant every nested project
+    read a src/ that didn't exist and always fell through to "no devtools
+    scaffold found", even when the scaffold was present. Routes through
+    project_manifest.content_root() instead -- the same helper scan.py,
+    sync.py, run.py, status.py, and cd.py already use for this exact
+    flat-vs-nested resolution -- so flat/legacy projects (content_root ==
+    proj_dir) are unaffected and nested ones now resolve correctly.
     """
-    src_dir = proj_dir / "src"
+    try:
+        from mocdem import project_manifest as _project_manifest
+        content_root = _project_manifest.content_root(proj_dir)
+    except Exception:
+        content_root = proj_dir
+    src_dir = content_root / "src"
     runner_path = src_dir / "devtools" / "runner.json"
     key = f"{kind}_cmd"
 
@@ -458,13 +577,13 @@ def _resolve_devtools_cmd(proj_dir: Path, kind: str) -> tuple:
                 cmd_template = _resolve_platform(cmd_template)
         except Exception:
             pass
-        cwd = proj_dir / runner.get("cwd", "src")
+        cwd = content_root / runner.get("cwd", "src")
     elif (src_dir / "devtools" / kind / "cli.py").exists():
         cmd_template = ["{python}", "-m", f"devtools.{kind}.cli"]
         cwd = src_dir
     elif (src_dir / "devtools" / kind / "cli.js").exists():
         cmd_template = ["{node}", f"src/devtools/{kind}/cli.js"]
-        cwd = proj_dir
+        cwd = content_root
     else:
         return None, None, "no devtools scaffold found (no runner.json, cli.py, or cli.js)"
 
@@ -594,6 +713,9 @@ def write_file(
         _lock = _find_project_lock(safe)
         if _lock:
             return _project_lock_denial(safe, _lock)
+        _cross = _find_cross_project_denial(safe)
+        if _cross:
+            return _cross
         _atomic_write_text(safe, content)
         return f"Written to {safe} successfully."
     except PermissionError as e:
@@ -631,6 +753,9 @@ def str_replace(
         _lock = _find_project_lock(safe)
         if _lock:
             return _project_lock_denial(safe, _lock)
+        _cross = _find_cross_project_denial(safe)
+        if _cross:
+            return _cross
 
         # BUG-122: str_replace intermittently raised a "file not found"-style
         # error on SESSION_BRIEF.md while append_to_file/search_and_replace
@@ -729,6 +854,9 @@ def insert_lines(
         _lock = _find_project_lock(safe)
         if _lock:
             return _project_lock_denial(safe, _lock)
+        _cross = _find_cross_project_denial(safe)
+        if _cross:
+            return _cross
         lines = Path(safe).read_text(encoding="utf-8").splitlines(keepends=True)
         total = len(lines)
         if after_line > total:
@@ -759,6 +887,9 @@ def create_directory(directory: _Dir) -> str:
         _lock = _find_project_lock(safe)
         if _lock:
             return _project_lock_denial(safe, _lock)
+        _cross = _find_cross_project_denial(safe)
+        if _cross:
+            return _cross
         os.makedirs(safe, exist_ok=True)
         return f"Directory created: {safe}"
     except PermissionError as e:
@@ -782,6 +913,9 @@ def delete_file(file_path: _File) -> str:
         _lock = _find_project_lock(safe)
         if _lock:
             return _project_lock_denial(safe, _lock)
+        _cross = _find_cross_project_denial(safe)
+        if _cross:
+            return _cross
         os.remove(safe)
         return f"Deleted: {safe}"
     except PermissionError as e:
@@ -831,6 +965,9 @@ def delete_directory(directory: _Dir) -> str:
         _lock = _find_project_lock(safe)
         if _lock:
             return _project_lock_denial(safe, _lock)
+        _cross = _find_cross_project_denial(safe)
+        if _cross:
+            return _cross
         shutil.rmtree(safe, onerror=_rmtree_onerror)
         return f"Directory deleted: {safe}"
     except PermissionError as e:
@@ -869,6 +1006,9 @@ def move_file(
             return _project_lock_denial(src, _src_lock)
         if _dst_lock:
             return _project_lock_denial(dst, _dst_lock)
+        _cross = _find_cross_project_denial(src) or _find_cross_project_denial(dst)
+        if _cross:
+            return _cross
         shutil.move(src, dst)
         return f"Moved: {source} -> {destination}"
     except PermissionError as e:
@@ -897,6 +1037,9 @@ def copy_file(
             return _project_lock_denial(src, _src_lock)
         if _dst_lock:
             return _project_lock_denial(dst, _dst_lock)
+        _cross = _find_cross_project_denial(src) or _find_cross_project_denial(dst)
+        if _cross:
+            return _cross
         shutil.copytree(src, dst) if os.path.isdir(src) else shutil.copy2(src, dst)
         return f"Copied: {source} -> {destination}"
     except PermissionError as e:
@@ -2968,6 +3111,9 @@ def append_to_file(
         _lock = _find_project_lock(safe)
         if _lock:
             return _project_lock_denial(safe, _lock)
+        _cross = _find_cross_project_denial(safe)
+        if _cross:
+            return _cross
         if not content.endswith("\n"):
             content += "\n"
         with open(safe, "a", encoding="utf-8") as f:
@@ -3075,6 +3221,9 @@ def patch_file(
         _lock = _find_project_lock(safe)
         if _lock:
             return _project_lock_denial(safe, _lock)
+        _cross = _find_cross_project_denial(safe)
+        if _cross:
+            return _cross
         content = Path(safe).read_text(encoding="utf-8")
         errors = []
         for i, patch in enumerate(patches):
@@ -3117,6 +3266,9 @@ def search_and_replace(
         _lock = _find_project_lock(safe)
         if _lock:
             return _project_lock_denial(safe, _lock)
+        _cross = _find_cross_project_denial(safe)
+        if _cross:
+            return _cross
         skip_dirs = set(CFG.get("fs", {}).get("skip_dirs", []))
         results = []
         changed = skipped = 0
@@ -3591,8 +3743,5 @@ def gui_set(
 
 
 # =============================================================================
-# Start
+# Start migrated to src/main.py
 # =============================================================================
-
-if __name__ == "__main__":
-    server.run()
